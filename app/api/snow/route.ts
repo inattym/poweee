@@ -12,6 +12,9 @@ const OPEN_METEO_RETRY_DELAYS_MS = [300, 900];
 type OpenMeteoSnowResponse = {
   hourly?: {
     snowfall?: Array<number | null>;
+    temperature_2m?: Array<number | null>;
+    relative_humidity_2m?: Array<number | null>;
+    wind_speed_10m?: Array<number | null>;
   };
 };
 
@@ -20,6 +23,10 @@ type SnowApiSuccessResponse = {
   source: "open-meteo";
   snowfall_last_12h_cm: number;
   snowfall_last_3h_cm: number;
+  snowfall_last_24h_cm: number;
+  temperature_c: number | null;
+  relative_humidity_pct: number | null;
+  wind_speed_ms: number | null;
 };
 
 type SnowApiUnavailableResponse = {
@@ -27,6 +34,10 @@ type SnowApiUnavailableResponse = {
   source: "open-meteo";
   snowfall_last_12h_cm: null;
   snowfall_last_3h_cm: null;
+  snowfall_last_24h_cm: null;
+  temperature_c: null;
+  relative_humidity_pct: null;
+  wind_speed_ms: null;
   error: string;
 };
 
@@ -82,32 +93,44 @@ export async function GET(request: Request) {
     `https://api.open-meteo.com/v1/forecast` +
     `?latitude=${lat}` +
     `&longitude=${lon}` +
-    `&hourly=snowfall` +
+    `&hourly=snowfall,temperature_2m,relative_humidity_2m,wind_speed_10m` +
     `&past_days=1`;
 
   try {
     const data = await fetchOpenMeteoSnow(url);
 
     const snowfall = data.hourly?.snowfall ?? [];
+    const temps = data.hourly?.temperature_2m ?? [];
+    const rhs = data.hourly?.relative_humidity_2m ?? [];
+    const winds = data.hourly?.wind_speed_10m ?? [];
 
+    const last24h = snowfall.slice(-24);
     const last12h = snowfall.slice(-12);
     const last3h = snowfall.slice(-3);
 
-    const totalSnow12h = last12h.reduce(
-      (sum: number, value: number | null) => sum + (value ?? 0),
-      0
-    );
+    const sumArr = (arr: Array<number | null>) =>
+      arr.reduce((sum: number, v: number | null) => sum + (v ?? 0), 0);
 
-    const totalSnow3h = last3h.reduce(
-      (sum: number, value: number | null) => sum + (value ?? 0),
-      0
-    );
+    const totalSnow24h = sumArr(last24h);
+    const totalSnow12h = sumArr(last12h);
+    const totalSnow3h = sumArr(last3h);
+
+    // Latest available values for current conditions
+    const lastTemp = temps.length > 0 ? temps[temps.length - 1] : null;
+    const lastRh = rhs.length > 0 ? rhs[rhs.length - 1] : null;
+    // Open-Meteo wind_speed_10m is in km/h; convert to m/s
+    const lastWindKmh = winds.length > 0 ? winds[winds.length - 1] : null;
+    const lastWindMs = lastWindKmh !== null ? lastWindKmh / 3.6 : null;
 
     const response: SnowApiSuccessResponse = {
       available: true,
       source: "open-meteo",
       snowfall_last_12h_cm: totalSnow12h,
       snowfall_last_3h_cm: totalSnow3h,
+      snowfall_last_24h_cm: totalSnow24h,
+      temperature_c: lastTemp ?? null,
+      relative_humidity_pct: lastRh ?? null,
+      wind_speed_ms: lastWindMs !== null ? Math.round(lastWindMs * 10) / 10 : null,
     };
 
     return NextResponse.json(response);
@@ -119,6 +142,10 @@ export async function GET(request: Request) {
       source: "open-meteo",
       snowfall_last_12h_cm: null,
       snowfall_last_3h_cm: null,
+      snowfall_last_24h_cm: null,
+      temperature_c: null,
+      relative_humidity_pct: null,
+      wind_speed_ms: null,
       error: "Snow provider unavailable",
     };
 

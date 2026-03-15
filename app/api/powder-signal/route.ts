@@ -1,23 +1,10 @@
 import { NextResponse } from "next/server";
-import { computePowderProbability } from "../../../lib/powderProbability";
+import { computeSnowOpportunity } from "../../../lib/snowOpportunity";
+import { computeCrowding } from "../../../lib/crowding";
 import { resorts } from "../../../data/resorts";
 import { getSupabaseServerKey, getSupabaseUrl } from "../../../lib/supabase";
 import { haversineMiles } from "../../../lib/geo";
-
-type PowderSignal = {
-  probability: number | null;
-  level: "low" | "watch" | "rising" | "strong";
-  reasons: string[];
-};
-
-type PowderSignalResult = PowderSignal & {
-  snowfallLast12hCm: number;
-  snowfallLast3hCm: number;
-  hasTrafficAnomaly: boolean;
-  hasTrafficBuild: boolean;
-  weatherStationCount: number;
-  snowSource: "open-meteo" | "weather-stations" | "none";
-};
+import type { PowderSignalV2Result } from "../../../lib/types";
 
 type WeatherStation = {
   id: number;
@@ -43,7 +30,14 @@ type SignalRow = {
 type SnowApiResponse = {
   snowfall_last_12h_cm?: number;
   snowfall_last_3h_cm?: number;
+  snowfall_last_24h_cm?: number;
+  temperature_c?: number | null;
+  relative_humidity_pct?: number | null;
+  wind_speed_ms?: number | null;
 };
+
+const TRAFFIC_BUILD_LOOKBACK_HOURS = 24;
+const TRAFFIC_ANOMALY_LOOKBACK_HOURS = 12;
 
 function toNumber(value: string | number | null | undefined): number | null {
   if (value === null || value === undefined || value === "") return null;
@@ -91,7 +85,7 @@ function estimateSnowfallSignals(stations: WeatherStation[]): {
   return { snowfallLast12hCm, snowfallLast3hCm };
 }
 
-function classifyLevel(probability: number | null): PowderSignal["level"] {
+function classifyLevel(probability: number | null): "low" | "watch" | "rising" | "strong" {
   if (probability === null) return "low";
   if (probability < 25) return "low";
   if (probability < 50) return "watch";
@@ -109,17 +103,26 @@ function buildReasons(
 
   if (snowfall12 >= 8) reasons.push("meaningful 12h snowfall");
   if (snowfall3 >= 3) reasons.push("recent snowfall still active");
-  if (trafficBuild) reasons.push("traffic build detected");
+  if (trafficBuild) reasons.push("recent traffic build detected");
   if (anomaly) reasons.push("severe congestion anomaly detected");
 
   return reasons;
 }
 
+type SnowTotals = {
+  snowfallLast12hCm: number;
+  snowfallLast3hCm: number;
+  snowfallLast24hCm: number;
+  temperatureC: number | null;
+  relativeHumidityPct: number | null;
+  windSpeedMs: number | null;
+};
+
 async function fetchSnowTotals(
   baseUrl: string,
   lat: number,
   lon: number
-): Promise<{ snowfallLast12hCm: number; snowfallLast3hCm: number } | null> {
+): Promise<SnowTotals | null> {
   try {
     const res = await fetch(`${baseUrl}/api/snow?lat=${lat}&lon=${lon}`, {
       cache: "no-store",
@@ -144,7 +147,14 @@ async function fetchSnowTotals(
       return null;
     }
 
-    return { snowfallLast12hCm, snowfallLast3hCm };
+    return {
+      snowfallLast12hCm,
+      snowfallLast3hCm,
+      snowfallLast24hCm: data.snowfall_last_24h_cm ?? snowfallLast12hCm,
+      temperatureC: data.temperature_c ?? null,
+      relativeHumidityPct: data.relative_humidity_pct ?? null,
+      windSpeedMs: data.wind_speed_ms ?? null,
+    };
   } catch (err) {
     console.error("snow fetch failed", err);
     return null;
@@ -165,8 +175,13 @@ export async function GET(request: Request) {
   This route is the backend source of truth for powder probability shown in the UI.
   */
 
-  const results: Record<string, PowderSignalResult> = {};
-  const baseUrl = process.env.BASE_URL || new URL(request.url).origin;
+  const requestUrl = new URL(request.url);
+  const baseUrl = process.env.BASE_URL || requestUrl.origin;
+  const originBucketParam = requestUrl.searchParams.get("originBucket");
+  const originBucket =
+    originBucketParam && originBucketParam.trim().length > 0
+      ? originBucketParam.trim()
+      : null;
 
   let stations: WeatherStation[] = [];
 
@@ -185,10 +200,7 @@ export async function GET(request: Request) {
     console.error("weather station fetch failed", err);
   }
 
-  const snowByResort = new Map<
-    string,
-    { snowfallLast12hCm: number; snowfallLast3hCm: number }
-  >();
+  const snowByResort = new Map<string, SnowTotals>();
 
   await Promise.all(
     resorts.map(async (resort) => {
@@ -202,14 +214,23 @@ export async function GET(request: Request) {
   // --- Traffic build detection ---
   const supabaseUrl = getSupabaseUrl();
   const supabaseAnonKey = getSupabaseServerKey();
-  const recentCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const trafficBuildCutoff = new Date(
+    Date.now() - TRAFFIC_BUILD_LOOKBACK_HOURS * 60 * 60 * 1000
+  ).toISOString();
+  const trafficAnomalyCutoff = new Date(
+    Date.now() - TRAFFIC_ANOMALY_LOOKBACK_HOURS * 60 * 60 * 1000
+  ).toISOString();
 
   const trafficBuildSet = new Set<string>();
 
   if (supabaseUrl && supabaseAnonKey) {
     try {
       const res = await fetch(
-        `${supabaseUrl}/rest/v1/traffic_build?select=resort_name&last_seen=gte.${encodeURIComponent(recentCutoff)}`,
+        `${supabaseUrl}/rest/v1/traffic_build?select=resort_name&last_seen=gte.${encodeURIComponent(trafficBuildCutoff)}${
+          originBucket
+            ? `&origin_bucket=eq.${encodeURIComponent(originBucket)}`
+            : ""
+        }`,
         {
           headers: {
             apikey: supabaseAnonKey,
@@ -238,7 +259,11 @@ export async function GET(request: Request) {
   if (supabaseUrl && supabaseAnonKey) {
     try {
       const res = await fetch(
-        `${supabaseUrl}/rest/v1/traffic_anomalies?select=resort_name&sampled_at=gte.${encodeURIComponent(recentCutoff)}`,
+        `${supabaseUrl}/rest/v1/traffic_anomalies?select=resort_name&sampled_at=gte.${encodeURIComponent(trafficAnomalyCutoff)}${
+          originBucket
+            ? `&origin_bucket=eq.${encodeURIComponent(originBucket)}`
+            : ""
+        }`,
         {
           headers: {
             apikey: supabaseAnonKey,
@@ -261,6 +286,8 @@ export async function GET(request: Request) {
     }
   }
 
+  const v2Results: Record<string, PowderSignalV2Result> = {};
+
   for (const resort of resorts) {
     // Find nearby weather stations for this resort
     const nearbyStations = stations
@@ -279,6 +306,8 @@ export async function GET(request: Request) {
       directSnowTotals?.snowfallLast12hCm ?? stationEstimate.snowfallLast12hCm;
     const snowfallLast3hCm =
       directSnowTotals?.snowfallLast3hCm ?? stationEstimate.snowfallLast3hCm;
+    const snowfallLast24hCm =
+      directSnowTotals?.snowfallLast24hCm ?? stationEstimate.snowfallLast12hCm;
     const snowSource = directSnowTotals
       ? "open-meteo"
       : nearbyStations.length > 0
@@ -288,13 +317,31 @@ export async function GET(request: Request) {
     const hasTrafficAnomaly = anomalySet.has(resort.name);
     const hasTrafficBuild = trafficBuildSet.has(resort.name);
 
-    const probability = computePowderProbability(
-      snowfallLast12hCm,
-      snowfallLast3hCm,
-      hasTrafficAnomaly,
-      hasTrafficBuild
-    );
+    // --- v2: Snow Opportunity (P(A) * P(B) * P(C)) ---
+    // Default weather values when Open-Meteo data unavailable
+    const temperatureC = directSnowTotals?.temperatureC ?? -5;
+    const relativeHumidityPct = directSnowTotals?.relativeHumidityPct ?? 70;
+    const windSpeedMs = directSnowTotals?.windSpeedMs ?? 3;
 
+    const snowOpp = computeSnowOpportunity({
+      snowfall3hCm: snowfallLast3hCm,
+      snowfall12hCm: snowfallLast12hCm,
+      snowfall24hCm: snowfallLast24hCm,
+      temperatureC,
+      relativeHumidityPct,
+      windSpeedMs,
+      regionId: "wasatch",
+    });
+
+    // --- v2: Crowding (independent pillar) ---
+    const crowding = computeCrowding({
+      // EWMA not yet wired; will be added when EWMA persistence is active
+      normalizedEwma: 0,
+      now: new Date(),
+    });
+
+    // Legacy probability: use Snow Opportunity percentage for backward compat
+    const probability = snowOpp.probabilityPct;
     const level = classifyLevel(probability);
 
     const reasons = buildReasons(
@@ -304,12 +351,24 @@ export async function GET(request: Request) {
       hasTrafficBuild
     );
 
-    results[resort.name] = {
+    v2Results[resort.name] = {
+      snowOpportunity: {
+        probability: snowOpp.probability,
+        probabilityPct: snowOpp.probabilityPct,
+        components: snowOpp.components,
+        wetBulbC: snowOpp.wetBulbC,
+        densityKgM3: snowOpp.densityKgM3,
+      },
+      crowding: {
+        demandScore: crowding.demandScore,
+        label: crowding.label,
+      },
       probability,
       level,
       reasons,
       snowfallLast12hCm,
       snowfallLast3hCm,
+      snowfallLast24hCm,
       hasTrafficAnomaly,
       hasTrafficBuild,
       weatherStationCount: nearbyStations.length,
@@ -319,6 +378,6 @@ export async function GET(request: Request) {
 
   return NextResponse.json({
     success: true,
-    resorts: results,
+    resorts: v2Results,
   });
 }

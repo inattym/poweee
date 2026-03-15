@@ -1,19 +1,13 @@
 import { NextResponse } from "next/server";
-import { computeChaosIndex } from "../../../lib/chaosIndex";
-import { resorts } from "../../../data/resorts";
+import { computeAccessFriction, canyonStatusToHazards } from "../../../lib/accessFriction";
+import { getResortById, resorts } from "../../../data/resorts";
+import type { CorridorKey, CorridorStatus } from "../../../data/corridors";
 import { getSupabaseServerKey, getSupabaseUrl } from "../../../lib/supabase";
 import { haversineMiles } from "../../../lib/geo";
+import { fetchGoogleRoute } from "../../../lib/googleRoutes";
+import { isGoogleMapsPaused } from "../../../lib/apiPauseCheck";
 
-type CanyonApiResponse = {
-  SR210?: {
-    status?: string;
-    reason?: string;
-  };
-  SR190?: {
-    status?: string;
-    reason?: string;
-  };
-};
+type CanyonApiResponse = Partial<Record<CorridorKey, CorridorStatus>>;
 
 type LatLon = {
   lat: number;
@@ -58,10 +52,10 @@ function getNearestResort(destination: LatLon) {
 }
 
 function getRestrictionSeverity(
-  canyonRoute: "SR210" | "SR190",
+  canyonRoute: CorridorKey,
   canyonData: CanyonApiResponse
 ): number {
-  const canyon = canyonRoute === "SR210" ? canyonData.SR210 : canyonData.SR190;
+  const canyon = canyonData[canyonRoute];
   const status = (canyon?.status || "").toLowerCase();
   const reason = (canyon?.reason || "").toLowerCase();
   const combined = `${status} ${reason}`;
@@ -72,6 +66,17 @@ function getRestrictionSeverity(
   if (combined.includes("restriction")) return 0.25;
 
   return 0;
+}
+
+function getCanyonHazards(
+  canyonRoute: CorridorKey,
+  canyonData: CanyonApiResponse
+) {
+  const canyon = canyonData[canyonRoute];
+  return canyonStatusToHazards(
+    canyon?.status ?? "open",
+    canyon?.reason
+  );
 }
 
 async function fetchBaselineMinutes(
@@ -159,9 +164,10 @@ async function fetchBaselineMinutes(
 
 export async function POST(req: Request) {
   const body = await req.json();
-  const { origin, destination } = body as {
+  const { origin, destination, resortId } = body as {
     origin?: LatLon;
     destination?: LatLon;
+    resortId?: string;
   };
 
   const validOrigin =
@@ -174,10 +180,18 @@ export async function POST(req: Request) {
     Number.isFinite(destination.lat) &&
     Number.isFinite(destination.lon);
 
-  if (!validOrigin || !validDestination) {
+  if (!validOrigin || (!validDestination && !resortId)) {
     return NextResponse.json(
       { error: "Invalid origin or destination coordinates" },
       { status: 400 }
+    );
+  }
+
+  // Check kill switch before making any Google Maps calls
+  if (await isGoogleMapsPaused()) {
+    return NextResponse.json(
+      { error: "Google Maps API is currently paused by admin" },
+      { status: 503 }
     );
   }
 
@@ -190,51 +204,42 @@ export async function POST(req: Request) {
     );
   }
 
-  const res = await fetch(
-    "https://routes.googleapis.com/directions/v2:computeRoutes",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": key,
-        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters",
-      },
-      body: JSON.stringify({
-        origin: {
-          location: {
-            latLng: {
-              latitude: origin.lat,
-              longitude: origin.lon,
-            },
-          },
-        },
-        destination: {
-          location: {
-            latLng: {
-              latitude: destination.lat,
-              longitude: destination.lon,
-            },
-          },
-        },
-        travelMode: "DRIVE",
-        routingPreference: "TRAFFIC_AWARE",
-      }),
-    }
+  const resolvedResort = resortId
+    ? getResortById(resortId)
+    : validDestination
+      ? getNearestResort(destination)
+      : undefined;
+
+  if (!resolvedResort) {
+    return NextResponse.json({ error: "Unknown resortId" }, { status: 400 });
+  }
+
+  const resolvedDestination = validDestination
+    ? destination
+    : {
+        lat: resolvedResort.lat,
+        lon: resolvedResort.lon,
+      };
+
+  const routeResult = await fetchGoogleRoute(
+    key,
+    origin.lat,
+    origin.lon,
+    resolvedDestination.lat,
+    resolvedDestination.lon
   );
 
-  if (!res.ok) {
-    const errorText = await res.text();
+  if (!routeResult.ok) {
     return NextResponse.json(
-      { error: "Failed to fetch Google route", details: errorText },
-      { status: 500 }
+      { error: "Failed to fetch Google route", details: routeResult.error },
+      { status: routeResult.status === 429 ? 429 : 500 }
     );
   }
 
-  const data = await res.json();
-  const route = data?.routes?.[0];
+  const route = routeResult.route;
+  const data = { routes: [route] };
   const currentTravelMinutes = parseDurationMinutes(route?.duration);
 
-  const nearestResort = getNearestResort(destination);
   const originBucket = `${Number(origin.lat).toFixed(2)}_${Number(origin.lon).toFixed(2)}`;
 
   const canyonRes = await fetch(`${getBaseUrl(req)}/api/canyon-status`, {
@@ -245,29 +250,47 @@ export async function POST(req: Request) {
     : {};
 
   const restrictionSeverity = getRestrictionSeverity(
-    nearestResort.canyonRoute,
+    resolvedResort.corridorKey,
     canyonData
   );
 
   const baselineFreeFlowMinutes = await fetchBaselineMinutes(
     originBucket,
-    nearestResort.name,
+    resolvedResort.name,
     currentTravelMinutes
   );
 
-  const chaosIndex = computeChaosIndex(
-    currentTravelMinutes,
-    baselineFreeFlowMinutes,
-    restrictionSeverity
-  );
+  // v2: Access Friction (replaces Chaos Index)
+  const hazards = getCanyonHazards(resolvedResort.corridorKey, canyonData);
+  const af = computeAccessFriction({
+    travelTimeNow: currentTravelMinutes,
+    t50: baselineFreeFlowMinutes, // bootstrap: use baseline as T50 proxy
+    hazards,
+  });
 
   return NextResponse.json({
     ...data,
-    chaosIndex,
+    // Legacy field: use AF chaos score for backward compatibility
+    chaosIndex: af.chaos,
     currentTravelMinutes,
     baselineFreeFlowMinutes,
     restrictionSeverity,
-    resortName: nearestResort.name,
-    canyonRoute: nearestResort.canyonRoute,
+    resortId: resolvedResort.id,
+    resortName: resolvedResort.name,
+    canyonRoute: resolvedResort.corridorKey,
+    // v2 Access Friction details
+    accessFriction: {
+      chaos: af.chaos,
+      congestion: af.congestion,
+      hazard: af.hazard,
+      weatherPenalty: af.weatherPenalty,
+      volatility: af.volatility,
+      buildState: af.buildState,
+      travelNowMin: af.travelNowMin,
+      travelMedianMin: af.travelMedianMin,
+      travel95thMin: af.travel95thMin,
+      hazards: af.hazards,
+      congestionLabel: af.congestionLabel,
+    },
   });
 }
